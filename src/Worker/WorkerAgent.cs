@@ -151,7 +151,8 @@ public sealed class WorkerAgent
         {
             WorkerId = _workerId,
             MaxConcurrent = _maxConcurrent,
-            FfmpegVersion = _ffmpegVersion
+            FfmpegVersion = _ffmpegVersion,
+            SupportsAuxFiles = true
         };
         reg.Hwaccels.AddRange(_hwAccels);
         reg.Encoders.AddRange(_encoders);
@@ -173,6 +174,13 @@ public sealed class WorkerAgent
         }
         finally
         {
+            // Any job still waiting for server-streamed aux files will never receive AuxComplete
+            // after this stream ends; clean them up and free their slots immediately.
+            foreach (var job in _jobs.Values)
+            {
+                job.AbortStaging("connection lost");
+            }
+
             linked.Cancel();
             _outbound.Writer.TryComplete();
             await Task.WhenAll(Safe(writerTask), Safe(heartbeatTask)).ConfigureAwait(false);
@@ -192,6 +200,12 @@ public sealed class WorkerAgent
             case ServerFrame.MsgOneofCase.Drain:
                 _draining = true;
                 Console.WriteLine($"[worker] draining: {frame.Drain.Reason}");
+                break;
+            case ServerFrame.MsgOneofCase.AuxFile:
+                OnAuxFile(frame.AuxFile);
+                break;
+            case ServerFrame.MsgOneofCase.AuxComplete:
+                OnAuxComplete(frame.AuxComplete);
                 break;
         }
     }
@@ -231,6 +245,29 @@ public sealed class WorkerAgent
         var jobTypeTag = WorkerMetrics.JobTypeTag(assign.Type);
         _jobTypes[assign.JobId] = jobTypeTag;
 
+        if (assign.WaitForAuxFiles)
+        {
+            try
+            {
+                job.BeginStaging();
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[worker] failed to prepare aux staging for job {assign.JobId}: {ex.Message}");
+                _jobs.TryRemove(assign.JobId, out _);
+                _jobTypes.TryRemove(assign.JobId, out _);
+                _outbound.Writer.TryWrite(new WorkerFrame
+                {
+                    Accepted = new JobAccepted { JobId = assign.JobId, Accepted = false, Reason = $"aux staging init failed: {ex.Message}" }
+                });
+                return;
+            }
+
+            _outbound.Writer.TryWrite(new WorkerFrame { Accepted = new JobAccepted { JobId = assign.JobId, Accepted = true } });
+            _metrics.JobStarted(jobTypeTag);
+            return;
+        }
+
         _outbound.Writer.TryWrite(new WorkerFrame { Accepted = new JobAccepted { JobId = assign.JobId, Accepted = true } });
         _metrics.JobStarted(jobTypeTag);
 
@@ -246,6 +283,22 @@ public sealed class WorkerAgent
             _jobTypes.TryRemove(assign.JobId, out _);
             _metrics.RemoveJob(assign.JobId);
             _metrics.JobFailed(jobTypeTag);
+        }
+    }
+
+    private void OnAuxFile(AuxFileData aux)
+    {
+        if (_jobs.TryGetValue(aux.JobId, out var job))
+        {
+            job.WriteAuxFile(aux.RelPath, aux.Chunk.Memory, aux.Eof);
+        }
+    }
+
+    private void OnAuxComplete(AuxFilesComplete complete)
+    {
+        if (_jobs.TryGetValue(complete.JobId, out var job))
+        {
+            job.CompleteAuxStaging(complete.Success, complete.Error);
         }
     }
 

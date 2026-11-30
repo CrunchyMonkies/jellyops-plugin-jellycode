@@ -33,6 +33,7 @@ message Register {
   repeated string encoders = 4;  // h264_nvenc, hevc_qsv, libx264...
   string ffmpeg_version = 5;
   repeated string decoders = 6;  // h264_cuvid, hevc_qsv, h264_vaapi, av1...
+  bool   supports_aux_files = 7; // worker supports AuxFileData/AuxFilesComplete staging before launch
 }
 
 message Heartbeat {
@@ -79,9 +80,11 @@ message LogLine {
 // ---------------------------------------------------------------------------------------------
 message ServerFrame {
   oneof msg {
-    AssignJob  assign  = 1; // ship encoder path + arg string + path map + job_id
-    JobControl control = 2; // PAUSE | RESUME | STOP | PING
-    Drain      drain   = 3; // stop accepting new jobs (graceful pod shutdown)
+    AssignJob        assign       = 1; // ship encoder path + arg string + path map + job_id
+    JobControl       control      = 2; // PAUSE | RESUME | STOP | PING
+    Drain            drain        = 3; // stop accepting new jobs (graceful pod shutdown)
+    AuxFileData      aux_file     = 4; // job-level: chunk of a server-local sidecar file (subtitle/font/concat)
+    AuxFilesComplete aux_complete = 5; // job-level: all aux files sent (or aborted); worker may launch ffmpeg
   }
 }
 
@@ -90,6 +93,21 @@ enum JobType {
   JOB_TYPE_HLS = 1;
   JOB_TYPE_DASH = 2;
   JOB_TYPE_TRICKPLAY = 3;
+}
+
+enum AuxEscapeMode {
+  AUX_ESCAPE_NONE = 0;
+  AUX_ESCAPE_FILTER_SINGLE_QUOTED = 1; // inside '...' in an ffmpeg filtergraph (double-quoted CLI arg)
+  AUX_ESCAPE_FILTER_UNQUOTED = 2;      // unquoted value inside an ffmpeg filtergraph
+  AUX_ESCAPE_CLI_DOUBLE_QUOTED = 3;    // inside "..." in a CLI argument (e.g. -i "...")
+  AUX_ESCAPE_CLI_UNQUOTED = 4;         // unquoted CLI argument (e.g. -i path)
+}
+
+message AuxPathMapping {
+  string        token = 1;        // placeholder in AssignJob.arguments to replace
+  string        aux_rel_path = 2; // relative path under <scratch>/<jobId>/aux/
+  bool          is_directory = 3; // true for directories (e.g. fontsdir) — created even if empty
+  AuxEscapeMode escape_mode = 4;  // escaping applied when substituting the worker-local path
 }
 
 message PathMap {
@@ -107,6 +125,21 @@ message AssignJob {
   PathMap path_map = 5;
   string output_dir = 6;            // canonical server output dir; rel_path is relative to this
   repeated string output_globs = 7; // which files to tail & stream back (e.g. *.ts, *.mp4, *.m3u8)
+  repeated AuxPathMapping aux_paths = 8; // placeholder -> worker-local <scratch>/<jobId>/aux/<rel>
+  bool wait_for_aux_files = 9;      // when true, worker waits for AuxFilesComplete before starting ffmpeg
+}
+
+message AuxFileData {
+  string job_id = 1;
+  string rel_path = 2; // path relative to <scratch>/<jobId>/aux/ (forward-slash separated)
+  bytes  chunk = 3;    // chunked (e.g. 64 KiB) to stay well under gRPC's 4 MiB default frame limit
+  bool   eof = 4;      // last chunk for this file
+}
+
+message AuxFilesComplete {
+  string job_id = 1;
+  bool   success = 2;  // true -> launch ffmpeg; false -> abort staged job and clean up
+  string error = 3;    // optional reason when success == false
 }
 
 message JobControl {

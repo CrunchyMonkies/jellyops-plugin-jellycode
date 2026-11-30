@@ -701,15 +701,23 @@ public sealed class RemoteTranscodeManager : ITranscodeManager, IRemoteFrameSink
             var handle = new RemoteJobHandle(transcodingJob.Id!, worker, directory, outputPath, transcodingJob, state, logStream);
             _remoteJobs[transcodingJob.Id!] = handle;
 
+            var (assignArgs, sidecarPlan, stageSidecars) = PrepareSidecarStaging(currentArgs, directory, state.MediaPath, worker);
+
             var assign = new AssignJob
             {
                 JobId = transcodingJob.Id,
                 EncoderPath = _mediaEncoder.EncoderPath,
-                Arguments = currentArgs,
+                Arguments = assignArgs,
                 Type = JobType.Hls,
                 OutputDir = directory,
-                PathMap = new PathMap()
+                PathMap = new PathMap(),
+                WaitForAuxFiles = stageSidecars && sidecarPlan.HasFilesToStream
             };
+            if (stageSidecars)
+            {
+                assign.AuxPaths.AddRange(sidecarPlan.Mappings);
+            }
+
             assign.OutputGlobs.Add("*.ts");
             assign.OutputGlobs.Add("*.mp4");
             assign.OutputGlobs.Add("*.m3u8");
@@ -738,8 +746,25 @@ public sealed class RemoteTranscodeManager : ITranscodeManager, IRemoteFrameSink
 
             if (accepted)
             {
-                // Success — break out of the retry loop.
+                // Success — stream any server-local sidecars before the worker starts ffmpeg.
                 state.TranscodingJob = transcodingJob;
+                if (assign.WaitForAuxFiles)
+                {
+                    try
+                    {
+                        await StageAuxFilesAsync(worker, transcodingJob.Id!, sidecarPlan, cancellationTokenSource.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception)
+                    {
+                        OnTranscodeFailedToStart(outputPath, transcodingJobType, state);
+                        throw;
+                    }
+                }
+
                 break;
             }
 
@@ -828,6 +853,108 @@ public sealed class RemoteTranscodeManager : ITranscodeManager, IRemoteFrameSink
         var header = Encoding.UTF8.GetBytes(Environment.NewLine + Environment.NewLine + "[remote] ffmpeg " + arguments + Environment.NewLine + Environment.NewLine);
         await logStream.WriteAsync(header, cancellationToken).ConfigureAwait(false);
         await logStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private IReadOnlyList<string> GetServerLocalRoots()
+    {
+        var roots = new List<string>(6);
+        static void AddIfSet(List<string> list, string? path)
+        {
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                list.Add(path);
+            }
+        }
+
+        AddIfSet(roots, _appPaths.ProgramDataPath);
+        AddIfSet(roots, _appPaths.DataPath);
+        AddIfSet(roots, _appPaths.CachePath);
+        AddIfSet(roots, _appPaths.ConfigurationDirectoryPath);
+        AddIfSet(roots, _appPaths.TempDirectory);
+        AddIfSet(roots, _serverConfigurationManager.GetEncodingOptions().FallbackFontPath);
+        return roots;
+    }
+
+    private (string AssignArguments, SidecarStagingPlan Plan, bool StageSidecars) PrepareSidecarStaging(
+        string arguments,
+        string outputDir,
+        string? mediaPath,
+        WorkerConnection worker)
+    {
+        var exclusions = new List<string>(2);
+        if (!string.IsNullOrWhiteSpace(outputDir))
+        {
+            exclusions.Add(outputDir);
+        }
+
+        if (!string.IsNullOrWhiteSpace(mediaPath))
+        {
+            exclusions.Add(mediaPath);
+        }
+
+        var plan = SidecarPathRewriter.Prepare(arguments, GetServerLocalRoots(), exclusions);
+        foreach (var missing in plan.MissingFiles)
+        {
+            _logger.LogWarning("Referenced server-local sidecar file {Path} does not exist; skipping staging", missing);
+        }
+
+        if (!plan.HasMappings)
+        {
+            return (arguments, plan, false);
+        }
+
+        if (!worker.SupportsAuxFiles)
+        {
+            _logger.LogWarning(
+                "Worker {WorkerId} does not advertise aux_files support; sending unrewritten server-local paths (upgrade worker image to enable subtitle/font staging)",
+                worker.WorkerId);
+            return (arguments, plan, false);
+        }
+
+        return (plan.RewrittenArguments, plan, true);
+    }
+
+    private async Task StageAuxFilesAsync(
+        WorkerConnection worker,
+        string jobId,
+        SidecarStagingPlan plan,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var bytes = await SidecarPathRewriter
+                .StreamFilesAsync(jobId, plan.Files, worker.TrySend, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!worker.TrySend(new ServerFrame
+                {
+                    AuxComplete = new AuxFilesComplete { JobId = jobId, Success = true }
+                }))
+            {
+                throw new IOException("Worker outbound stream closed before AuxFilesComplete could be sent.");
+            }
+
+            _logger.LogInformation(
+                "Staged {FileCount} auxiliary file(s) ({Bytes} bytes) for job {JobId} on worker {WorkerId}",
+                plan.Files.Count, bytes, jobId, worker.WorkerId);
+        }
+        catch (OperationCanceledException)
+        {
+            worker.TrySend(new ServerFrame
+            {
+                AuxComplete = new AuxFilesComplete { JobId = jobId, Success = false, Error = "cancelled" }
+            });
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to stage auxiliary files for job {JobId} on worker {WorkerId}", jobId, worker.WorkerId);
+            worker.TrySend(new ServerFrame
+            {
+                AuxComplete = new AuxFilesComplete { JobId = jobId, Success = false, Error = ex.Message }
+            });
+            throw new FfmpegException($"Failed to stage auxiliary files to worker {worker.WorkerId}: {ex.Message}");
+        }
     }
 
     private void StartSegmentCleaner(StreamState state, TranscodingJob transcodingJob)
@@ -1104,15 +1231,23 @@ public sealed class RemoteTranscodeManager : ITranscodeManager, IRemoteFrameSink
             var handle = new BatchJobHandle(jobId, worker, outputDir);
             _batchJobs[jobId] = handle;
 
+            var (assignArgs, sidecarPlan, stageSidecars) = PrepareSidecarStaging(arguments, outputDir, mediaPath: null, worker);
+
             var assign = new AssignJob
             {
                 JobId = jobId,
                 EncoderPath = _mediaEncoder.EncoderPath,
-                Arguments = arguments,
+                Arguments = assignArgs,
                 Type = JobType.Trickplay,
                 OutputDir = outputDir,
-                PathMap = new PathMap()
+                PathMap = new PathMap(),
+                WaitForAuxFiles = stageSidecars && sidecarPlan.HasFilesToStream
             };
+            if (stageSidecars)
+            {
+                assign.AuxPaths.AddRange(sidecarPlan.Mappings);
+            }
+
             assign.OutputGlobs.Add("*.jpg");
 
             _logger.LogInformation(
@@ -1150,11 +1285,17 @@ public sealed class RemoteTranscodeManager : ITranscodeManager, IRemoteFrameSink
                 continue;
             }
 
-            // Accepted — wait for the worker to finish extracting every frame. JobExited is the last frame
-            // on the ordered stream, so by the time ExitedTcs completes all files are on disk in outputDir.
+            // Accepted — stream any server-local sidecar files (e.g. concat lists), then wait for
+            // the worker to finish extracting every frame. JobExited is the last frame on the ordered
+            // stream, so by the time ExitedTcs completes all files are on disk in outputDir.
             int exitCode;
             try
             {
+                if (assign.WaitForAuxFiles)
+                {
+                    await StageAuxFilesAsync(worker, jobId, sidecarPlan, cancellationToken).ConfigureAwait(false);
+                }
+
                 exitCode = await handle.ExitedTcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
             finally

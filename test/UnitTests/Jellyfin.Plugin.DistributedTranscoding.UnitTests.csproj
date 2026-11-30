@@ -14,14 +14,24 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="../../src/Contracts/Jellyfin.Plugin.DistributedTranscoding.Contracts.csproj" />
+  </ItemGroup>
+
   <!-- Compile the pure-logic sources directly (they have no Jellyfin dependencies), so these tests
        don't need the Jellyfin host assemblies the Plugin project links against. -->
   <ItemGroup>
     <Compile Include="../../src/Plugin/Transcoding/WorkerTypeArgs.cs" />
+    <Compile Include="../../src/Plugin/Transcoding/SidecarPathRewriter.cs" />
     <Compile Include="../../src/Plugin/Configuration/WorkerTypeOptions.cs" />
     <Compile Include="../../src/Plugin/Configuration/RoutingRule.cs" />
     <Compile Include="../../src/Plugin/Transcoding/SelectionStages.cs" />
     <Compile Include="../../src/Worker/FfmpegCapabilities.cs" />
+    <Compile Include="../../src/Worker/AuxFileStaging.cs" />
+    <Compile Include="../../src/Worker/PathMap.cs" />
+    <Compile Include="../../src/Worker/FfmpegJob.cs" />
+    <Compile Include="../../src/Worker/OutputTailer.cs" />
+    <Compile Include="../../src/Worker/WorkerMetrics.cs" />
   </ItemGroup>
 
 </Project>
