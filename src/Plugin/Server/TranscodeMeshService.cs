@@ -50,7 +50,8 @@ public sealed class TranscodeMeshService : TranscodeMesh.TranscodeMeshBase
             hwAccels,
             encoders,
             register.FfmpegVersion,
-            decoders);
+            decoders,
+            register.SupportsAuxFiles);
         _registry.Add(worker);
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);

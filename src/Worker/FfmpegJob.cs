@@ -15,13 +15,25 @@ namespace Jellyfin.Plugin.DistributedTranscoding.Worker;
 /// </summary>
 public sealed class FfmpegJob
 {
+    private enum JobState
+    {
+        Pending,
+        Staging,
+        Running,
+        Finished
+    }
+
     private readonly AssignJob _assign;
     private readonly string _ffmpegPath;
     private readonly string _localDir;
+    private readonly AuxFileStaging _auxStaging;
     private readonly ChannelWriter<WorkerFrame> _outbound;
     private readonly Action<string, int> _onFinished;
     private readonly WorkerMetrics _metrics;
+    private readonly object _stateLock = new();
 
+    private JobState _state = JobState.Pending;
+    private string? _stagingError;
     private Process? _process;
     private OutputTailer? _tailer;
 
@@ -44,6 +56,7 @@ public sealed class FfmpegJob
         // Only fall back to the server's path if the worker was given none.
         _ffmpegPath = string.IsNullOrEmpty(ffmpegPath) ? assign.EncoderPath : ffmpegPath;
         _localDir = Path.Combine(scratchRoot, assign.JobId);
+        _auxStaging = new AuxFileStaging(Path.Combine(_localDir, AuxFileStaging.AuxSubdirName));
         _outbound = outbound;
         _onFinished = onFinished;
         _metrics = metrics;
@@ -51,9 +64,171 @@ public sealed class FfmpegJob
 
     public string JobId => _assign.JobId;
 
+    /// <summary>
+    /// Prepares the per-job scratch and auxiliary staging directories and puts the job into
+    /// <see cref="JobState.Staging"/> so it can receive <see cref="AuxFileData"/> frames before
+    /// launching ffmpeg.
+    /// </summary>
+    public void BeginStaging()
+    {
+        lock (_stateLock)
+        {
+            if (_state != JobState.Pending)
+            {
+                return;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(_localDir);
+                _auxStaging.PrepareDirectories(_assign.AuxPaths);
+                _state = JobState.Staging;
+            }
+            catch
+            {
+                _state = JobState.Finished;
+                TryCleanup();
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Writes a chunk of an auxiliary sidecar file into <c>&lt;localDir&gt;/aux/&lt;relPath&gt;</c>.
+    /// </summary>
+    public void WriteAuxFile(string relPath, ReadOnlyMemory<byte> chunk, bool eof)
+    {
+        lock (_stateLock)
+        {
+            if (_state != JobState.Staging || _stagingError is not null)
+            {
+                return;
+            }
+
+            try
+            {
+                _auxStaging.WriteChunk(relPath, chunk, eof);
+            }
+            catch (Exception ex)
+            {
+                _stagingError = ex.Message;
+                Console.Error.WriteLine($"[worker] job {JobId} aux file write error ({relPath}): {ex.Message}");
+                _auxStaging.CloseAll();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Finalizes auxiliary file staging: starts ffmpeg on success, or cleans up and reports exit -1
+    /// if staging was aborted or failed.
+    /// </summary>
+    public void CompleteAuxStaging(bool success, string? error)
+    {
+        string? failReason = null;
+        lock (_stateLock)
+        {
+            if (_state != JobState.Staging)
+            {
+                return;
+            }
+
+            _auxStaging.CloseAll();
+
+            if (!success || _stagingError is not null)
+            {
+                _state = JobState.Finished;
+                failReason = _stagingError ?? (string.IsNullOrWhiteSpace(error) ? "auxiliary staging aborted" : error);
+            }
+            else
+            {
+                _state = JobState.Running;
+            }
+        }
+
+        if (failReason is not null)
+        {
+            Console.Error.WriteLine($"[worker] job {JobId} aux staging failed: {failReason}");
+            _outbound.TryWrite(new WorkerFrame { Exited = new JobExited { JobId = JobId, ExitCode = -1 } });
+            TryCleanup();
+            _onFinished(JobId, -1);
+            return;
+        }
+
+        try
+        {
+            LaunchProcess();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[worker] failed to start staged job {JobId}: {ex.Message}");
+            lock (_stateLock)
+            {
+                _state = JobState.Finished;
+            }
+
+            _outbound.TryWrite(new WorkerFrame { Exited = new JobExited { JobId = JobId, ExitCode = -1 } });
+            TryCleanup();
+            _onFinished(JobId, -1);
+        }
+    }
+
+    /// <summary>
+    /// Aborts a job that is still waiting for auxiliary files (e.g. if the gRPC stream dropped mid-transfer)
+    /// so its scratch directory is removed and its worker slot is freed immediately.
+    /// </summary>
+    public void AbortStaging(string reason)
+    {
+        lock (_stateLock)
+        {
+            if (_state != JobState.Staging)
+            {
+                return;
+            }
+
+            _state = JobState.Finished;
+            _auxStaging.CloseAll();
+        }
+
+        Console.Error.WriteLine($"[worker] aborting staged job {JobId}: {reason}");
+        TryCleanup();
+        _onFinished(JobId, -1);
+    }
+
     public void Start()
     {
+        lock (_stateLock)
+        {
+            if (_state != JobState.Pending)
+            {
+                return;
+            }
+
+            _state = JobState.Running;
+        }
+
+        try
+        {
+            LaunchProcess();
+        }
+        catch
+        {
+            lock (_stateLock)
+            {
+                _state = JobState.Finished;
+            }
+
+            TryCleanup();
+            throw;
+        }
+    }
+
+    private void LaunchProcess()
+    {
         Directory.CreateDirectory(_localDir);
+        if (_assign.AuxPaths.Count > 0)
+        {
+            _auxStaging.PrepareDirectories(_assign.AuxPaths);
+        }
 
         var arguments = PathMapper.RewriteArguments(_assign.Arguments, _assign, _localDir);
         arguments += " -progress pipe:2 -stats_period 1";
@@ -234,6 +409,11 @@ public sealed class FfmpegJob
 
         var exitCode = SafeExitCode(process);
         Console.WriteLine($"[worker] job {JobId} exited with code {exitCode}");
+        lock (_stateLock)
+        {
+            _state = JobState.Finished;
+        }
+
         _outbound.TryWrite(new WorkerFrame { Exited = new JobExited { JobId = JobId, ExitCode = exitCode } });
 
         TryCleanup();
@@ -242,6 +422,26 @@ public sealed class FfmpegJob
 
     public void Stop()
     {
+        bool stoppedDuringStaging = false;
+        lock (_stateLock)
+        {
+            if (_state == JobState.Staging)
+            {
+                _state = JobState.Finished;
+                _auxStaging.CloseAll();
+                stoppedDuringStaging = true;
+            }
+        }
+
+        if (stoppedDuringStaging)
+        {
+            Console.WriteLine($"[worker] job {JobId} stopped during auxiliary file staging");
+            _outbound.TryWrite(new WorkerFrame { Exited = new JobExited { JobId = JobId, ExitCode = -1 } });
+            TryCleanup();
+            _onFinished(JobId, -1);
+            return;
+        }
+
         var process = _process;
         if (process is null)
         {
@@ -306,6 +506,7 @@ public sealed class FfmpegJob
     {
         try
         {
+            _auxStaging.CloseAll();
             _process?.Dispose();
             if (Directory.Exists(_localDir))
             {

@@ -23,7 +23,8 @@ public sealed class WorkerConnection
         IReadOnlyList<string>? hwAccels = null,
         IReadOnlyList<string>? encoders = null,
         string? ffmpegVersion = null,
-        IReadOnlyList<string>? decoders = null)
+        IReadOnlyList<string>? decoders = null,
+        bool supportsAuxFiles = false)
     {
         WorkerId = workerId;
         MaxConcurrent = maxConcurrent;
@@ -32,6 +33,7 @@ public sealed class WorkerConnection
         Encoders = encoders ?? Array.Empty<string>();
         Decoders = decoders ?? Array.Empty<string>();
         FfmpegVersion = string.IsNullOrWhiteSpace(ffmpegVersion) ? "unknown" : ffmpegVersion;
+        SupportsAuxFiles = supportsAuxFiles;
         LastSeenUtc = DateTime.UtcNow;
     }
 
@@ -65,6 +67,12 @@ public sealed class WorkerConnection
     /// The worker's ffmpeg version string (or "unknown").
     /// </summary>
     public string FfmpegVersion { get; }
+
+    /// <summary>
+    /// True when the worker advertised support for staging server-local auxiliary files
+    /// (<c>AuxFileData</c> / <c>AuxFilesComplete</c>) prior to ffmpeg launch.
+    /// </summary>
+    public bool SupportsAuxFiles { get; }
 
     /// <summary>
     /// UTC time of the last frame received from this worker (register or heartbeat).

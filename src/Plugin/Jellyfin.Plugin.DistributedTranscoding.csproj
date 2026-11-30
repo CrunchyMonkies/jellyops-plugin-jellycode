@@ -30,16 +30,19 @@
     (Private=false + ExcludeAssets=runtime). Shipping duplicate MediaBrowser.* DLLs causes
     type-identity conflicts when the host loads the plugin.
   -->
+  <PropertyGroup>
+    <JellyfinSrcDir Condition="'$(JellyfinSrcDir)' == ''">../../../jellyfin-src</JellyfinSrcDir>
+  </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../../jellyfin-src/MediaBrowser.Controller/MediaBrowser.Controller.csproj">
+    <ProjectReference Include="$(JellyfinSrcDir)/MediaBrowser.Controller/MediaBrowser.Controller.csproj">
       <Private>false</Private>
       <ExcludeAssets>runtime</ExcludeAssets>
     </ProjectReference>
-    <ProjectReference Include="../../../jellyfin-src/MediaBrowser.Common/MediaBrowser.Common.csproj">
+    <ProjectReference Include="$(JellyfinSrcDir)/MediaBrowser.Common/MediaBrowser.Common.csproj">
       <Private>false</Private>
       <ExcludeAssets>runtime</ExcludeAssets>
     </ProjectReference>
-    <ProjectReference Include="../../../jellyfin-src/MediaBrowser.Model/MediaBrowser.Model.csproj">
+    <ProjectReference Include="$(JellyfinSrcDir)/MediaBrowser.Model/MediaBrowser.Model.csproj">
       <Private>false</Private>
       <ExcludeAssets>runtime</ExcludeAssets>
     </ProjectReference>
