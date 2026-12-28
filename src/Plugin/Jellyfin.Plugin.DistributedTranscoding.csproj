@@ -14,11 +14,11 @@
   -->
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
-    <PackageReference Include="Grpc.AspNetCore" Version="2.71.0" />
+    <PackageReference Include="Grpc.AspNetCore" Version="2.85.0" />
     <!-- Bind to the HOST's Newtonsoft.Json (ExcludeAssets=runtime): the File Transformation plugin's
          RegisterTransformation(JObject) takes a Newtonsoft JObject, and JObject type identity must
          resolve to the host's copy or the cross-ALC reflected Invoke throws ArgumentException. -->
-    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" ExcludeAssets="runtime" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" ExcludeAssets="runtime" />
   </ItemGroup>
 
   <ItemGroup>
